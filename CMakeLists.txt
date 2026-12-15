@@ -399,6 +399,7 @@ ${ext}${defs}#define X16RV2_STAGE ${stage}
                               ${x16rv2_kernels}
                               ${vkminer_optional_kernels}
                       INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+                      LIGHT ${x16rv2_kernels}
                       EMBED "${CMAKE_CURRENT_BINARY_DIR}/generated/embedded_spirv.cpp")
 
     # The kernels the binary carries, and the --algo-dir override that replaces

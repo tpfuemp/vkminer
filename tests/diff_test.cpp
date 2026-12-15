@@ -39,7 +39,10 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
+#include <map>
 #include <memory>
+#include <thread>
 #include <vector>
 
 // The inherited C expects the miner to own these. A test is not the miner, so
@@ -223,9 +226,24 @@ void screened_target(const vkminer::Algorithm &algo, const uint32_t *target,
         out[i] = (i >= 8 - kept) ? target[i] : 0xffffffffu;
 }
 
+// The nonces [first, last) of one reference sweep, appended in order.
+void reference_slice(const vkminer::Algorithm &algo, const uint32_t *header,
+                     const uint32_t *screen, uint64_t start, uint32_t first,
+                     uint32_t last, std::vector<Candidate> *out)
+{
+    for (uint32_t i = first; i < last; i++) {
+        Candidate c;
+        c.nonce = start + i;
+        if (algo.verify(header, c.nonce, screen, c.hash))
+            out->push_back(c);
+    }
+}
+
 // Every nonce in [start, start + count) that the reference says meets the
 // target the kernel screens on, in increasing order. This is the answer; the
 // device is measured against it.
+// Runs on all host cores; the first nonce is hashed alone because some
+// references fill a table on first use.
 void reference_candidates(const vkminer::Algorithm &algo,
                           const uint32_t *header, const uint32_t *target,
                           uint64_t start, uint32_t count,
@@ -234,13 +252,43 @@ void reference_candidates(const vkminer::Algorithm &algo,
     uint32_t screen[8];
     screened_target(algo, target, screen);
 
-    out->clear();
-    for (uint32_t i = 0; i < count; i++) {
-        Candidate c;
-        c.nonce = start + i;
-        if (algo.verify(header, c.nonce, screen, c.hash))
-            out->push_back(c);
+    // Passes and kernels repeat the same ranges: memoize.
+    const size_t header_words = algo.header_bytes() / 4;
+    std::vector<uint32_t> key(header, header + header_words);
+    key.insert(key.end(), screen, screen + 8);
+    key.push_back(static_cast<uint32_t>(start));
+    key.push_back(static_cast<uint32_t>(start >> 32));
+    key.push_back(count);
+    static std::map<std::vector<uint32_t>, std::vector<Candidate>> memo;
+    const auto hit = memo.find(key);
+    if (hit != memo.end()) {
+        *out = hit->second;
+        return;
     }
+
+    out->clear();
+    if (count == 0)
+        return;
+    reference_slice(algo, header, screen, start, 0, 1, out);
+
+    const uint32_t rest = count - 1;
+    const uint32_t workers = std::max(1u, std::min(
+        std::thread::hardware_concurrency(), rest / 64u));
+    std::vector<std::vector<Candidate>> parts(workers);
+    std::vector<std::thread> threads;
+    for (uint32_t w = 0; w < workers; w++) {
+        const uint32_t first = 1 + static_cast<uint32_t>(
+            static_cast<uint64_t>(rest) * w / workers);
+        const uint32_t last = 1 + static_cast<uint32_t>(
+            static_cast<uint64_t>(rest) * (w + 1) / workers);
+        threads.emplace_back(reference_slice, std::cref(algo), header, screen,
+                             start, first, last, &parts[w]);
+    }
+    for (std::thread &t : threads)
+        t.join();
+    for (const std::vector<Candidate> &p : parts)
+        out->insert(out->end(), p.begin(), p.end());
+    memo.emplace(std::move(key), *out);
 }
 
 // What one dispatch came back with, against what the reference says that range
@@ -637,7 +685,8 @@ bool run_device(vkminer::ComputeBackend &backend, const vkminer::DeviceInfo &inf
 void usage(const char *program)
 {
     std::printf("usage: %s [algo] [nonces] [queue-depth] [--no-int64] "
-                "[--nonces-per-invocation N] [--kernel NAME]\n", program);
+                "[--nonces-per-invocation N] [--kernel NAME] "
+                "[--algo-dir DIR]\n", program);
 }
 
 }  // namespace
@@ -651,8 +700,9 @@ int main(int argc, char *argv[])
     // only way to point this test at an algorithm's 2x32 fallback on a device
     // that has shaderInt64, and it must be set before the backend exists.
     // --nonces-per-invocation likewise, for a module searching several nonces
-    // per invocation, and --kernel for a module the device would not open
-    // with, which is otherwise never compared against the reference here.
+    // per invocation, --kernel for a module the device would not open with,
+    // which is otherwise never compared against the reference here, and
+    // --algo-dir for a module that is not built in.
     const char *args[4] = { argv[0], nullptr, nullptr, nullptr };
     int count = 1;
     for (int i = 1; i < argc; i++) {
@@ -668,6 +718,9 @@ int main(int argc, char *argv[])
             opt_nonces_per_invocation = static_cast<int>(n);
         } else if (std::strcmp(argv[i], "--kernel") == 0 && i + 1 < argc) {
             opt_kernel = argv[++i];
+        } else if (std::strcmp(argv[i], "--algo-dir") == 0 && i + 1 < argc) {
+            // As the miner's: modules found there replace the built-in ones.
+            opt_algo_dir = argv[++i];
         } else if (count < 4) {
             args[count++] = argv[i];
         } else {

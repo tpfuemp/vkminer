@@ -21,6 +21,11 @@
 
 #define VKMINER_X11_TAIL x16rv2_unused_tail
 
+// SHAvite and ECHO: 16 interleaved T-table copies (16 KiB), see aes.glsl.
+#ifndef VKMINER_AES_COPIES
+#define VKMINER_AES_COPIES 16
+#endif
+
 #include "algorithms/x11/x11_kernel.glsl"
 #include "shaders/common/fugue512.glsl"
 #include "shaders/common/hamsi512.glsl"

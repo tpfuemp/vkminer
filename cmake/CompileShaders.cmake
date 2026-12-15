@@ -6,7 +6,8 @@
 #                       [INCLUDE_DIRS <dir> ...]
 #                       [TARGET_ENV  <env>]    # default vulkan1.1
 #                       [OUTPUT_DIR  <dir>]    # default <builddir>/spv
-#                       [EMBED       <file.cpp>])
+#                       [EMBED       <file.cpp>]
+#                       [LIGHT       <a.comp> ...]) # of SOURCES, see below
 #
 # EMBED additionally generates a C++ source file holding the compiled modules
 # as arrays, so that the binary carries its own kernels. The variable
@@ -35,6 +36,13 @@ else()
         "(Debian/Ubuntu: glslang-tools, or the LunarG Vulkan SDK).")
 endif()
 
+# Large kernels take several GB each to optimize, so under Ninja shader
+# compiles get their own small pool; sources listed as LIGHT stay out of it.
+set(VKMINER_SHADER_JOBS 3 CACHE STRING
+    "Shader compiles run at once (Ninja only)")
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS
+             vkminer_shaders=${VKMINER_SHADER_JOBS})
+
 # Whether the compiler found above accepts a GLSL extension, so an optional
 # module can be left out on an older compiler instead of failing the build.
 #
@@ -62,7 +70,7 @@ endfunction()
 
 function(add_spirv_shaders target)
     cmake_parse_arguments(ARG "" "TARGET_ENV;OUTPUT_DIR;EMBED"
-                          "SOURCES;INCLUDE_DIRS" ${ARGN})
+                          "SOURCES;INCLUDE_DIRS;LIGHT" ${ARGN})
 
     if(NOT ARG_SOURCES)
         message(FATAL_ERROR "add_spirv_shaders(${target}): no SOURCES given")
@@ -84,20 +92,20 @@ function(add_spirv_shaders target)
         list(APPEND include_flags "-I${dir}")
     endforeach()
 
-    # glslangValidator has no depfile support, so an edit to an included .glsl
-    # would not rebuild the shaders that include it. Globbing the include
-    # directories is coarser than a depfile -- every shader rebuilds when any
-    # include changes -- but it is right, and a stale kernel is not a mistake
-    # worth being efficient about. New include files still need a re-configure.
+    # glslc writes a depfile. glslangValidator has none, so for it every
+    # shader depends on every include (coarse but never stale); new include
+    # files then need a re-configure.
     #
     # Two places, because not every included .glsl is shared: a kernel compiled
     # twice over different types keeps its body beside its algorithm.
     set(include_deps "")
-    foreach(dir IN LISTS ARG_INCLUDE_DIRS)
-        file(GLOB_RECURSE found "${dir}/shaders/common/*.glsl"
-                                "${dir}/algorithms/*.glsl")
-        list(APPEND include_deps ${found})
-    endforeach()
+    if(NOT VKMINER_SHADER_COMPILER_KIND STREQUAL glslc)
+        foreach(dir IN LISTS ARG_INCLUDE_DIRS)
+            file(GLOB_RECURSE found "${dir}/shaders/common/*.glsl"
+                                    "${dir}/algorithms/*.glsl")
+            list(APPEND include_deps ${found})
+        endforeach()
+    endif()
 
     set(outputs "")
     set(names "")
@@ -105,6 +113,10 @@ function(add_spirv_shaders target)
         get_filename_component(src_abs "${src}" ABSOLUTE)
         get_filename_component(name "${src}" NAME_WE)
         set(out "${ARG_OUTPUT_DIR}/${name}.spv")
+        set(pool JOB_POOL vkminer_shaders)
+        if(src IN_LIST ARG_LIGHT)
+            set(pool "")
+        endif()
 
         if(VKMINER_SHADER_COMPILER_KIND STREQUAL glslc)
             set(cmd "${VKMINER_SHADER_COMPILER}"
@@ -127,6 +139,7 @@ function(add_spirv_shaders target)
             COMMAND ${cmd}
             DEPENDS "${src_abs}" ${include_deps}
             ${depfile}
+            ${pool}
             COMMENT "SPIR-V ${name}.spv (${ARG_TARGET_ENV})"
             VERBATIM)
         list(APPEND outputs "${out}")

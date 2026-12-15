@@ -68,8 +68,15 @@ if [ "$CLEAN" -eq 1 ]; then
     rm -rf "$BUILD_DIR"
 fi
 
+# Use ccache for C and C++ when it is installed.
+LAUNCHER=()
+if command -v ccache > /dev/null 2>&1; then
+    LAUNCHER=(-DCMAKE_C_COMPILER_LAUNCHER=ccache
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+fi
+
 cmake -B "$BUILD_DIR" -G "$GENERATOR" \
-      -DCMAKE_BUILD_TYPE="$BUILD_TYPE" "$@"
+      -DCMAKE_BUILD_TYPE="$BUILD_TYPE" "${LAUNCHER[@]}" "$@"
 
 if [ -n "$JOBS" ]; then
     cmake --build "$BUILD_DIR" --parallel "$JOBS"

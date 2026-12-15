@@ -104,6 +104,14 @@ const uint kAesT0[256] = uint[256](
 #if VKMINER_AES_TABLE == 4
 shared uint aes_t[1024];
 #define AES_T(r, x) aes_t[256u * (r) + (x)]
+#elif defined(VKMINER_AES_COPIES)
+// VKMINER_AES_COPIES (power of two, <= 32) copies of T0, entry x of copy c at
+// x * COPIES + c; each invocation reads its own copy, to cut bank conflicts.
+shared uint aes_t[256 * VKMINER_AES_COPIES];
+#define AES_T(r, x)                                                         \
+    rotl32(aes_t[(x) * uint(VKMINER_AES_COPIES)                             \
+                 + (gl_LocalInvocationIndex & uint(VKMINER_AES_COPIES - 1))], \
+           8u * (r))
 #else
 shared uint aes_t[256];
 #define AES_T(r, x) rotl32(aes_t[x], 8u * (r))
@@ -112,6 +120,15 @@ shared uint aes_t[256];
 // Fills the tables, lane `lane` of `width`, and waits for the workgroup.
 void aes_table_load(uint lane, uint width)
 {
+#if VKMINER_AES_TABLE != 4 && defined(VKMINER_AES_COPIES)
+    for (uint i = lane; i < 256u; i += width) {
+        uint t = kAesT0[i];
+        // Start at copy i so neighbouring lanes store to different banks.
+        for (uint c = 0u; c < uint(VKMINER_AES_COPIES); c++)
+            aes_t[i * uint(VKMINER_AES_COPIES)
+                  + ((c + i) & uint(VKMINER_AES_COPIES - 1))] = t;
+    }
+#else
     for (uint i = lane; i < 256u; i += width) {
 #if VKMINER_AES_TABLE == 4
         for (uint r = 0u; r < 4u; r++)
@@ -120,6 +137,7 @@ void aes_table_load(uint lane, uint width)
         aes_t[i] = kAesT0[i];
 #endif
     }
+#endif
     barrier();
 }
 
